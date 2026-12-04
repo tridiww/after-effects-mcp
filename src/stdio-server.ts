@@ -61,18 +61,32 @@ const LAYER_TARGETED_TOOLS = new Set([
   'get_path', 'set_path_keyframes', 'add_shape_operator', 'set_3d_layer',
   'set_material_options', 'set_geometry_options', 'set_camera_options', 'set_light_options',
   'add_mask', 'list_masks', 'get_mask_path', 'set_mask_path', 'set_mask_keyframes',
-  'set_mask_properties', 'delete_mask', 'batch_set_expressions'
+  'set_mask_properties', 'delete_mask', 'batch_set_expressions', 'manage_layer_style',
+  'inspect_properties'
 ]);
 const INTEGRATION_TOOLS = new Set([
   ...LAYER_TARGETED_TOOLS, 'create_path', 'add_to_render_queue', 'list_render_queue',
   'list_render_templates', 'set_render_queue_item', 'remove_from_render_queue',
   'control_render', 'queue_in_ame', 'set_comp_renderer', 'get_3d_info',
   'list_project_items', 'set_active_composition', 'set_proxy', 'remove_proxy',
-  'get_current_time', 'set_current_time', 'snap_to_marker', 'get_nearest_marker', 'navigate_markers'
+  'get_current_time', 'set_current_time', 'snap_to_marker', 'get_nearest_marker', 'navigate_markers',
+  'execute_extendscript'
 ]);
 
 // Tool definitions
 const TOOLS: Array<Tool & { generator: (params: any) => string }> = [
+  {
+    name: 'execute_extendscript',
+    description: 'Execute caller-supplied ExtendScript (.jsx) in After Effects through the CEP bridge. Returns the script result or detailed error information including file, line, and stack when available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', minLength: 1, description: 'ExtendScript source code. The final expression or an explicit return value is returned to the caller.' }
+      },
+      required: ['code']
+    },
+    generator: generators.generateExecuteExtendScript
+  },
   // ============================================
   // PROJECT TOOLS
   // ============================================
@@ -1653,6 +1667,49 @@ const TOOLS: Array<Tool & { generator: (params: any) => string }> = [
     },
     generator: generators.generateListEffects
   },
+  {
+    name: 'manage_layer_style',
+    description: 'Add or configure an After Effects Layer Style on a layer. Use inspect_properties first to get exact property names and matchName paths for values in properties.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        compId: { type: 'number' },
+        compName: { type: 'string' },
+        layerIndex: { type: 'number' },
+        layerName: { type: 'string' },
+        style: {
+          type: 'string',
+          enum: ['Drop Shadow', 'Inner Shadow', 'Outer Glow', 'Inner Glow', 'Bevel and Emboss', 'Satin', 'Color Overlay', 'Gradient Overlay', 'Stroke'],
+          description: 'Layer Style to add or configure'
+        },
+        enabled: { type: 'boolean', description: 'Enable or disable the style when the enabled property is exposed' },
+        properties: {
+          type: 'object',
+          description: 'Property values keyed by display name or matchName path from inspect_properties; colors may be RGB objects or numeric arrays'
+        }
+      },
+      required: ['style']
+    },
+    generator: generators.generateManageLayerStyle
+  },
+  {
+    name: 'inspect_properties',
+    description: 'Recursively inspect a layer or one of its effects, returning property names, matchNames, types, key counts, and readable current values.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        compId: { type: 'number' },
+        compName: { type: 'string' },
+        layerIndex: { type: 'number' },
+        layerName: { type: 'string' },
+        effectIndex: { type: 'number', description: 'Inspect this effect index instead of the full layer' },
+        effectName: { type: 'string', description: 'Inspect this effect name or matchName instead of the full layer' },
+        includeValues: { type: 'boolean', description: 'Include readable current values (default true)' },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 64, description: 'Maximum property tree depth (default 64)' }
+      }
+    },
+    generator: generators.generateInspectProperties
+  },
 
   // ============================================
   // TEMPLATE TOOLS (Motion Graphics)
@@ -2020,6 +2077,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     // Execute in After Effects
     const result = await communicator.executeScript(script);
+
+    if (name === 'execute_extendscript' && result.success) {
+      let executionResult: any;
+      try {
+        executionResult = typeof result.data === 'string' ? JSON.parse(result.data) : result.data;
+      } catch (error) {
+        throw new Error(`Could not decode ExtendScript response: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!executionResult || executionResult.__aeMcpExtendScript !== true) {
+        throw new Error('After Effects returned an invalid ExtendScript response');
+      }
+      const response = executionResult.success
+        ? { success: true, data: executionResult.result, executionTime: result.executionTime }
+        : { success: false, error: executionResult.error, executionTime: result.executionTime };
+      return {
+        content: [{ type: 'text', text: JSON.stringify(response) }],
+        isError: !executionResult.success
+      };
+    }
 
     return {
       content: [

@@ -172,6 +172,13 @@ export {
   generateQueueInAME
 } from './generators/renderQueueGenerators.js';
 
+// Advanced ExtendScript, layer-style, and property-inspection tools
+export {
+  generateExecuteExtendScript,
+  generateManageLayerStyle,
+  generateInspectProperties
+} from './generators/advancedGenerators.js';
+
 // Helpers (for direct use if needed)
 export {
   escapeString,

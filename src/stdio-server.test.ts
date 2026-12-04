@@ -13,7 +13,7 @@ type Tool = { name: string; inputSchema: any; generator: (params: any) => string
 
 // Load the real registration/handler code with only the transport and AE IPC
 // mocked. This exercises dispatch without starting AE or creating command files.
-function createServer() {
+function createServer(extendScriptResponse?: Record<string, unknown>) {
   const handlers = new Map<unknown, Handler>();
   const scripts: string[] = [];
   class Server {
@@ -24,7 +24,14 @@ function createServer() {
     async executeScript(script: string) {
       new vm.Script(script);
       scripts.push(script);
-      return { success: true, data: { accepted: true } };
+      const data = script.includes('__AE_MCP_EXTENDSCRIPT_RESULT__')
+        ? JSON.stringify(extendScriptResponse ?? {
+          __aeMcpExtendScript: true,
+          success: true,
+          result: { accepted: true }
+        })
+        : { accepted: true };
+      return { success: true, data };
     }
   }
   const modules: Record<string, unknown> = {
@@ -64,7 +71,7 @@ describe('MCP tool registration and dispatch', () => {
   it('registers every generator exactly once with a matching name', async () => {
     const server = createServer();
     const { tools } = await server.list();
-    assert.equal(tools.length, 102);
+    assert.equal(tools.length, 105);
     assert.equal(new Set(tools.map((tool: Tool) => tool.name)).size, tools.length);
     const normalized = (name: string) => name.replace(/_/g, '').toLowerCase();
     for (const [name, generate] of Object.entries(generators)) {
@@ -83,6 +90,7 @@ describe('MCP tool registration and dispatch', () => {
 
   const vertices = [[0, 0], [100, 0], [50, 100]];
   const cases: Record<string, object> = {
+    execute_extendscript: { code: 'return app.version;' },
     create_path: { vertices },
     get_path: {},
     set_path_keyframes: { keyframes: [{ time: 0, vertices }] },
@@ -119,6 +127,8 @@ describe('MCP tool registration and dispatch', () => {
     navigate_markers: { direction: 'next' },
     batch_set_expressions: { expressions: [{ property: 'ADBE Transform Group/ADBE Rotate Z', expression: 'time' }] }
   };
+  cases.manage_layer_style = { style: 'Outer Glow', properties: { 'outerGlow/opacity': 75 } };
+  cases.inspect_properties = {};
   for (const [name, args] of Object.entries(cases)) {
     it(`${name} dispatches to a syntactically valid script`, async () => {
       const server = createServer();
@@ -138,7 +148,8 @@ describe('MCP tool registration and dispatch', () => {
     'get_path', 'set_path_keyframes', 'add_shape_operator', 'set_3d_layer',
     'set_material_options', 'set_geometry_options', 'set_camera_options', 'set_light_options',
     'add_mask', 'list_masks', 'get_mask_path', 'set_mask_path', 'set_mask_keyframes',
-    'set_mask_properties', 'delete_mask', 'batch_set_expressions'
+    'set_mask_properties', 'delete_mask', 'batch_set_expressions', 'manage_layer_style',
+    'inspect_properties'
   ];
   for (const name of layerTargets) {
     it(`${name} advertises and validates either layer selector before IPC`, async () => {
@@ -291,6 +302,55 @@ describe('MCP tool registration and dispatch', () => {
     assert.match(server.scripts[0], /prop0\.property\("ADBE Transform Group"\)/);
     assert.match(server.scripts[0], /prop0\.property\("ADBE Position"\)/);
     assert.match(server.scripts[0], /prop1\.property\("ADBE Rotate Z"\)/);
+  });
+
+  it('execute_extendscript returns script values and detailed ExtendScript failures', async () => {
+    const successServer = createServer();
+    const success = await successServer.call('execute_extendscript', { code: 'return app.version;' });
+    assert.equal(success.isError, false);
+    assert.equal(JSON.parse(success.content[0].text).data.accepted, true);
+    assert.match(successServer.scripts[0], /try \{/);
+    assert.match(successServer.scripts[0], /JSON\.stringify/);
+    assert.match(successServer.scripts[0], /fileName/);
+
+    const failureServer = createServer({
+      __aeMcpExtendScript: true,
+      success: false,
+      error: { name: 'ReferenceError', message: 'missing variable', fileName: 'test.jsx', line: 12, stack: 'stack trace' }
+    });
+    const failure = await failureServer.call('execute_extendscript', { code: 'throw new Error("bad");' });
+    assert.equal(failure.isError, true);
+    const error = JSON.parse(failure.content[0].text).error;
+    assert.equal(error.message, 'missing variable');
+    assert.equal(error.fileName, 'test.jsx');
+    assert.equal(error.line, 12);
+  });
+
+  it('manage_layer_style uses app.executeCommand and exposes Layer Styles paths', async () => {
+    const server = createServer();
+    const result = await server.call('manage_layer_style', {
+      compName: 'Test', layerName: 'Target', style: 'Outer Glow',
+      enabled: true,
+      properties: { 'outerGlow/opacity': 75, 'outerGlow/color': { r: 1, g: 0.5, b: 0 } }
+    });
+    assert.equal(result.isError, false);
+    assert.match(server.scripts[0], /ADBE Layer Styles/);
+    assert.match(server.scripts[0], /app\.executeCommand/);
+    assert.match(server.scripts[0], /__aeMcpStyle\.enabled = true/);
+    assert.match(server.scripts[0], /outerGlow\/opacity/);
+    assert.match(server.scripts[0], /\[1, 0\.5, 0\]/);
+  });
+
+  it('inspect_properties builds a recursive layer/effect property tree', async () => {
+    const server = createServer();
+    const result = await server.call('inspect_properties', {
+      compName: 'Test', layerIndex: 1, effectName: 'Gaussian Blur'
+    });
+    assert.equal(result.isError, false);
+    assert.match(server.scripts[0], /ADBE Effect Parade/);
+    assert.match(server.scripts[0], /matchName/);
+    assert.match(server.scripts[0], /__aeMcpInspect/);
+    assert.match(server.scripts[0], /numProperties/);
   });
 
   it('rejects unknown tools and invalid generated inputs without contacting AE', async () => {
